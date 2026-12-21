@@ -1,0 +1,54 @@
+#!/bin/sh
+# 1nspector: build once with Cargo, then open the interactive view.
+# Usage: ./1nspector [--plain] [--probe] [--help]
+set -e
+
+# Find the folder this script lives in, following symlinks (so it also works
+# when linked into ~/bin or /usr/local/bin).
+src=$0
+while [ -L "$src" ]; do
+  link=$(readlink "$src")
+  case $link in
+    /*) src=$link ;;
+    *) src=$(dirname "$src")/$link ;;
+  esac
+done
+DIR=$(cd "$(dirname "$src")" && pwd)
+BIN="$DIR/target/release/inspector"
+
+# Cargo installed by rustup may not be on PATH yet in this shell.
+if ! command -v cargo >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
+  PATH="$HOME/.cargo/bin:$PATH"
+fi
+
+needs_build() {
+  [ ! -x "$BIN" ] && return 0
+  [ -n "$(find "$DIR/src" "$DIR/Cargo.toml" "$DIR/Cargo.lock" -newer "$BIN" 2>/dev/null | head -n 1)" ]
+}
+
+if needs_build; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "1nspector is written in Rust, and needs Rust once to build itself."
+    if [ -t 0 ]; then
+      printf "Install Rust now with rustup (https://rustup.rs)? [y/N] "
+      read -r answer
+      case $answer in
+        y|Y|yes|YES)
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          PATH="$HOME/.cargo/bin:$PATH"
+          ;;
+        *)
+          echo "To install it yourself: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+          exit 1
+          ;;
+      esac
+    else
+      echo "Install it with: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+      exit 1
+    fi
+  fi
+  echo "Building 1nspector (the first build takes about a minute)..."
+  cargo build --release --quiet --manifest-path "$DIR/Cargo.toml"
+fi
+
+exec "$BIN" "$@"
