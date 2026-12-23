@@ -15,22 +15,24 @@ use crate::facts::{self, SECS};
 
 // ---------------------------------------------------------------- colours
 
-const BG: u32 = 0x101215;
-const FG: u32 = 0xd9dde3;
-const HI: u32 = 0xf3f5f8;
-const DIM: u32 = 0xa3aab4;
-const FAINT: u32 = 0x848b95;
-const RULE: u32 = 0x22272e;
+// Three planes: recessed chrome (sidebar, footer, open tools), the content
+// plane, and raised cards. Each step is two greys apart in 256-colour mode,
+// so the planes stay apart in Terminal.app too.
+const WELL: u32 = 0x0b0d10; // 232
+const APP: u32 = 0x1a1d22; // 234
+const CARD: u32 = 0x2e3238; // 236
+const CARD_SEL_IDLE: u32 = 0x383d45; // 237
+const CARD_SEL: u32 = 0x414752; // 238
+const FG: u32 = 0xd9dde3; // 253
+const HI: u32 = 0xf3f5f8; // 255
+const LABEL: u32 = 0xb2b9c2; // 249
+const META: u32 = 0x8f96a0; // 246
 const CYAN: u32 = 0x5fafff;
 const AMBER: u32 = 0xffb84d;
 const RED: u32 = 0xff6b6b;
 const GREEN: u32 = 0x5fd7af;
 const BEAT_ON: u32 = 0x9fd0ff;
-const BEAT_OFF: u32 = 0x3a6a9a;
-const SIDE_ON: u32 = 0x1c2a3a;
-const SIDE_IDLE: u32 = 0x181c22;
-const ROW_ON: u32 = 0x19222d;
-const ROW_IDLE: u32 = 0x15191e;
+const BEAT_OFF: u32 = 0x5f87af;
 
 const PALETTE: [u32; 6] = [0xc3a6ff, 0x5fd7af, 0xff8fc6, 0xa8d65c, 0xe0c3a0, 0x7fd3d3];
 
@@ -106,8 +108,8 @@ fn mark(app: &App, fi: usize, ti: usize) -> Mark {
     match (&r.phase, &r.last) {
         (Phase::Running(_), _) if live => Mark { m: "●", color: BEAT_ON, rank: 1 },
         (Phase::Running(_), _) => Mark { m: spin(), color: CYAN, rank: 2 },
-        (Phase::Queued, _) => Mark { m: "◌", color: FAINT, rank: 2 },
-        (Phase::NotTested, None) => Mark { m: "-", color: FAINT, rank: 0 },
+        (Phase::Queued, _) => Mark { m: "◌", color: META, rank: 2 },
+        (Phase::NotTested, None) => Mark { m: "-", color: META, rank: 0 },
         (_, Some(d)) => match &d.kind {
             Kind::Failed(_) => Mark { m: "✗", color: RED, rank: 5 },
             Kind::Unknown(_) => Mark { m: "?", color: AMBER, rank: 4 },
@@ -147,10 +149,10 @@ fn tool_value(app: &App, fi: usize, ti: usize) -> (String, u32) {
             Kind::Unknown(why) => (why.clone(), AMBER),
             Kind::Failed(why) => (why.clone(), RED),
         },
-        (Phase::NotTested, _) => ("not tested · r to test".into(), FAINT),
-        (Phase::Queued, _) => ("queued".into(), FAINT),
-        (Phase::Running(_), _) => ("running…".into(), FAINT),
-        (Phase::Idle, None) => (String::new(), FAINT),
+        (Phase::NotTested, _) => ("not tested · r to test".into(), META),
+        (Phase::Queued, _) => ("queued".into(), META),
+        (Phase::Running(_), _) => ("running…".into(), META),
+        (Phase::Idle, None) => (String::new(), META),
     }
 }
 
@@ -191,6 +193,47 @@ fn pad(s: &str, w: usize) -> String {
 }
 
 /// Break `s` into lines of at most `w` columns.
+fn expand_tabs(line: &str) -> String {
+    let mut out = String::new();
+    let mut col = 0;
+    for ch in line.chars() {
+        if ch == '\t' {
+            let n = 8 - col % 8;
+            out.push_str(&" ".repeat(n));
+            col += n;
+        } else {
+            out.push(ch);
+            col += ch.width().unwrap_or(0);
+        }
+    }
+    out
+}
+
+/// Command output keeps its columns: long lines are cut, not wrapped.
+fn clip(s: &str, w: usize) -> Vec<String> {
+    s.lines().map(|l| fit(&expand_tabs(l), w)).collect()
+}
+
+/// Break `s` at spaces into lines of at most `w` columns.
+fn wrap_words(s: &str, w: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in s.split(' ').filter(|x| !x.is_empty()) {
+        let need = if cur.is_empty() { width(word) } else { width(&cur) + 1 + width(word) };
+        if need > w && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn wrap(s: &str, w: usize) -> Vec<String> {
     let mut out = Vec::new();
     for line in s.lines() {
@@ -223,56 +266,45 @@ fn fill(buf: &mut Buffer, area: Rect, bg: u32) {
 
 const SIDE_W: u16 = 20;
 const NARROW: u16 = 64;
-const MAX_OUT: usize = 12;
+const MAX_OUT: usize = 14;
+const CARD_MIN: usize = 26;
+const CARD_GAP: usize = 2;
+const CARD_H: usize = 3;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
-    fill(f.buffer_mut(), area, BG);
-    if area.height < 6 || area.width < 24 {
-        f.render_widget(Line::styled("1nspector: window too small", st(DIM)), area);
+    fill(f.buffer_mut(), area, WELL);
+    if area.height < 8 || area.width < 24 {
+        f.render_widget(Line::styled("1nspector: window too small", st(LABEL)), area);
         return;
     }
     app.hits = Default::default();
 
     let footer = Rect { x: area.x, y: area.bottom() - 1, width: area.width, height: 1 };
-    let rule = Rect { y: footer.y - 1, height: 1, ..footer };
-    let body = Rect { height: area.height - 2, ..area };
-    draw_rule(f.buffer_mut(), rule);
+    let body = Rect { height: area.height - 1, ..area };
     draw_footer(f, footer);
 
     if area.width < NARROW {
         // Narrow: sections become one row of tabs above the facts.
-        let tabs = Rect { x: body.x + 1, y: body.y, width: body.width.saturating_sub(2), height: 1 };
+        let tabs = Rect { height: 1, ..body };
         draw_tabs(f, app, tabs);
-        draw_rule(f.buffer_mut(), Rect { y: body.y + 1, height: 1, ..body });
-        let main = Rect { x: body.x + 1, y: body.y + 2, width: body.width.saturating_sub(2), height: body.height.saturating_sub(2) };
-        draw_facts(f, app, main, 12);
+        let plane = Rect { y: body.y + 1, height: body.height - 1, ..body };
+        fill(f.buffer_mut(), plane, APP);
+        let main = Rect { x: plane.x + 1, y: plane.y + 1, width: plane.width.saturating_sub(2), height: plane.height.saturating_sub(1) };
+        draw_facts(f, app, main);
     } else {
-        let side = Rect { x: body.x + 1, y: body.y + 1, width: SIDE_W - 2, height: body.height.saturating_sub(1) };
+        let side = Rect { width: SIDE_W, ..body };
         draw_sections(f, app, side);
-        let line = Rect { x: body.x + SIDE_W, y: body.y, width: 1, height: body.height };
-        for y in line.y..line.bottom() {
-            f.buffer_mut()[(line.x, y)].set_symbol("│").set_fg(c(RULE));
-        }
-        let main = Rect {
-            x: body.x + SIDE_W + 2,
-            y: body.y + 1,
-            width: body.width.saturating_sub(SIDE_W + 4),
-            height: body.height.saturating_sub(1),
-        };
-        draw_facts(f, app, main, 16);
-    }
-}
-
-fn draw_rule(buf: &mut Buffer, r: Rect) {
-    for x in r.x..r.right() {
-        buf[(x, r.y)].set_symbol("─").set_fg(c(RULE));
+        let plane = Rect { x: body.x + SIDE_W, width: body.width - SIDE_W, ..body };
+        fill(f.buffer_mut(), plane, APP);
+        let main = Rect { x: plane.x + 2, y: plane.y + 1, width: plane.width.saturating_sub(4), height: plane.height.saturating_sub(1) };
+        draw_facts(f, app, main);
     }
 }
 
 fn draw_footer(f: &mut Frame, r: Rect) {
     let key = |k: &'static str| Span::styled(k, st(CYAN).add_modifier(Modifier::BOLD));
-    let txt = |t: &'static str| Span::styled(t, st(DIM));
+    let txt = |t: &'static str| Span::styled(t, st(META));
     let left = Line::from(vec![Span::raw("  "), key("↑↓"), txt(" move    "), key("←→"), txt(" out / in    "), key("r"), txt(" re-run")]);
     f.render_widget(left, r);
     let right = Line::from(vec![key("q"), txt(" quit  ")]);
@@ -288,27 +320,33 @@ fn section_mark(app: &App, s: usize) -> Option<Mark> {
     worst(app, &keys).filter(|m| m.m != "◌")
 }
 
+/// The selected section is a tab on the content plane, joined to it on the right.
 fn draw_sections(f: &mut Frame, app: &mut App, r: Rect) {
     let z0 = app.zone == Zone::Sections;
     for (i, name) in SECS.iter().enumerate() {
-        let y = r.y + i as u16;
+        let y = r.y + 1 + i as u16;
         if y >= r.bottom() {
             break;
         }
         let row = Rect { x: r.x, y, width: r.width, height: 1 };
         let on = i == app.sec;
         if on {
-            fill(f.buffer_mut(), row, if z0 { SIDE_ON } else { SIDE_IDLE });
+            fill(f.buffer_mut(), row, APP);
         }
-        let cursor = if on && z0 { "›" } else { " " };
-        let name_style = if on { st(HI).add_modifier(Modifier::BOLD) } else { st(DIM) };
+        let bar = if on && z0 { Span::styled("▌", st(CYAN)) } else { Span::raw(" ") };
+        let name_style = match (on, z0) {
+            (true, true) => st(HI).add_modifier(Modifier::BOLD),
+            (true, false) => st(FG).add_modifier(Modifier::BOLD),
+            _ => st(LABEL),
+        };
         let m = section_mark(app, i);
         let w = r.width as usize;
         let line = Line::from(vec![
-            Span::styled(format!(" {cursor} "), st(CYAN)),
+            bar,
+            Span::raw("  "),
             Span::styled(pad(name, w.saturating_sub(6)), name_style),
             Span::styled(m.as_ref().map(|m| m.m).unwrap_or(" "), st(m.as_ref().map(|m| m.color).unwrap_or(FG))),
-            Span::raw(" "),
+            Span::raw("  "),
         ]);
         f.render_widget(line, row);
         app.hits.sections.push((row, i));
@@ -317,7 +355,7 @@ fn draw_sections(f: &mut Frame, app: &mut App, r: Rect) {
 
 fn draw_tabs(f: &mut Frame, app: &mut App, r: Rect) {
     let z0 = app.zone == Zone::Sections;
-    let mut x = r.x;
+    let mut x = r.x + 1;
     for (i, name) in SECS.iter().enumerate() {
         let on = i == app.sec;
         let m = section_mark(app, i);
@@ -330,176 +368,219 @@ fn draw_tabs(f: &mut Frame, app: &mut App, r: Rect) {
             break;
         }
         let cell = Rect { x, y: r.y, width: w, height: 1 };
-        let style = if on { st(HI).bg(c(if z0 { SIDE_ON } else { SIDE_IDLE })).add_modifier(Modifier::BOLD) } else { st(DIM) };
+        let style = match (on, z0) {
+            (true, true) => st(HI).bg(c(APP)).add_modifier(Modifier::BOLD),
+            (true, false) => st(FG).bg(c(APP)).add_modifier(Modifier::BOLD),
+            _ => st(LABEL),
+        };
         f.render_widget(Span::styled(label, style), cell);
         app.hits.sections.push((cell, i));
         x += w + 1;
     }
 }
 
-struct Out {
-    line: Line<'static>,
-    row: usize,
-    head: bool,
+/// One screen line of the facts area: part of a row of cards, or a line of the open tools.
+enum Item {
+    Cards { first: usize, line: usize },
+    Panel(Line<'static>),
+    Gap,
 }
 
-fn draw_facts(f: &mut Frame, app: &mut App, r: Rect, name_w: usize) {
+fn draw_facts(f: &mut Frame, app: &mut App, r: Rect) {
     let w = r.width as usize;
     let z1 = app.zone == Zone::Facts;
     let rows = app.facts_in(app.sec);
     let si = app.sel_idx();
-    let mut out: Vec<Out> = Vec::new();
+    let n = rows.len().max(1);
+    let cols = ((w + CARD_GAP) / (CARD_MIN + CARD_GAP)).clamp(1, 4).min(n);
+    let card_w = (w - CARD_GAP * (cols - 1)) / cols;
 
-    for (j, &fi) in rows.iter().enumerate() {
-        let fact = &app.facts[fi];
-        let open = app.open[fi];
-        let keys: Vec<(usize, usize)> = (0..fact.tools.len()).map(|ti| (fi, ti)).collect();
-        let (main_t, val, val_c) = row_value(app, fi);
-        let lead = match (worst(app, &keys), mark(app, fi, main_t)) {
-            (Some(w), m) if w.rank >= 3 && w.rank > m.rank => w,
-            (_, m) => m,
-        };
-        let more = if fact.tools.len() > 1 && !open { format!("+{}", fact.tools.len() - 1) } else { String::new() };
-        let val_w = w.saturating_sub(1 + 3 + name_w + width(&more) + 3);
-        let gap = w.saturating_sub(1 + 3 + name_w + width(&fit(&val, val_w)) + width(&more) + 1);
-        let on = j == si;
-        let val_style = if on && z1 { st(val_c).add_modifier(Modifier::BOLD) } else { st(val_c) };
-        out.push(Out {
-            line: Line::from(vec![
-                Span::raw(" "),
-                Span::styled(format!("{:<3}", lead.m), st(lead.color)),
-                Span::styled(pad(fact.name, name_w), st(DIM)),
-                Span::styled(fit(&val, val_w), val_style),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(more, st(FAINT)),
-                Span::raw(" "),
-            ]),
-            row: j,
-            head: true,
-        });
-
-        if open {
-            let indent = 4;
-            let inner = w.saturating_sub(indent + 2).max(10);
-            let mut used: Vec<u32> = Vec::new();
-            for ti in 0..fact.tools.len() {
-                let tool = &fact.tools[ti];
-                let name = tool_name(tool.cmd);
-                let color = tool_color(name)
-                    .filter(|c| !used.contains(c))
-                    .unwrap_or_else(|| *PALETTE.iter().find(|c| !used.contains(c)).unwrap_or(&PALETTE[ti % PALETTE.len()]));
-                used.push(color);
-                let run = &app.runs[fi][ti];
-                let tm = mark(app, fi, ti);
-                let meta = match &run.last {
-                    Some(d) => match d.rc {
-                        Some(rc) => format!("exit {rc} · {} ms · {}", d.ms, d.at),
-                        None => format!("{} ms · {}", d.ms, d.at),
-                    },
-                    None => String::new(),
-                };
-                let head_w = indent + 2 + width(name) + 1 + 2;
-                let meta = fit(&meta, w.saturating_sub(head_w + 2));
-                let gap = w.saturating_sub(head_w + width(&meta) + 1);
-                let pre = " ".repeat(indent);
-                out.push(Out {
-                    line: Line::from(vec![
-                        Span::raw(pre.clone()),
-                        Span::styled("▪ ", st(color)),
-                        Span::styled(name.to_string(), st(color).add_modifier(Modifier::BOLD)),
-                        Span::raw(" "),
-                        Span::styled(format!("{:<2}", tm.m.trim()), st(tm.color)),
-                        Span::raw(" ".repeat(gap)),
-                        Span::styled(meta, st(FAINT)),
-                        Span::raw(" "),
-                    ]),
-                    row: j,
-                    head: false,
-                });
-                let body = " ".repeat(indent + 2);
-                for (k, l) in wrap(&format!("$ {}", tool.cmd), inner).into_iter().enumerate() {
-                    let l = if k == 0 { l } else { format!("  {l}") };
-                    out.push(Out { line: Line::from(vec![Span::raw(body.clone()), Span::styled(l, st(DIM))]), row: j, head: false });
-                }
-                match &run.last {
-                    Some(d) => {
-                        let text = if !d.out.trim().is_empty() { d.out.trim_end().to_string() } else { d.err.trim_end().to_string() };
-                        let text_c = if d.out.trim().is_empty() && !d.err.trim().is_empty() { RED } else { FG };
-                        let text = if text.is_empty() { "(no output)".to_string() } else { text };
-                        let all = wrap(&text, inner);
-                        let n = all.len();
-                        for l in all.into_iter().take(MAX_OUT) {
-                            out.push(Out {
-                                line: Line::from(vec![Span::raw(body.clone()), Span::styled(l, st(text_c))]),
-                                row: j,
-                                head: false,
-                            });
-                        }
-                        if n > MAX_OUT {
-                            out.push(Out {
-                                line: Line::from(vec![
-                                    Span::raw(body.clone()),
-                                    Span::styled(format!("… {} more lines", n - MAX_OUT), st(FAINT)),
-                                ]),
-                                row: j,
-                                head: false,
-                            });
-                        }
-                        let note = match &d.kind {
-                            Kind::Ok(v) => v.warn.as_ref().map(|why| (format!("! {why}"), AMBER)),
-                            Kind::Unknown(why) => Some((format!("? {why}"), AMBER)),
-                            Kind::Failed(why) if facts::first(&text) == Some(why.trim()) => None,
-                            Kind::Failed(why) => Some((format!("✗ {why}"), RED)),
-                        };
-                        if let Some((note, nc)) = note {
-                            for l in wrap(&note, inner) {
-                                out.push(Out {
-                                    line: Line::from(vec![Span::raw(body.clone()), Span::styled(l, st(nc))]),
-                                    row: j,
-                                    head: false,
-                                });
-                            }
-                        }
-                    }
-                    None => {
-                        let (v, vc) = tool_value(app, fi, ti);
-                        out.push(Out { line: Line::from(vec![Span::raw(body.clone()), Span::styled(v, st(vc))]), row: j, head: false });
-                    }
-                }
-                if ti + 1 < fact.tools.len() {
-                    out.push(Out { line: Line::raw(""), row: j, head: false });
-                }
+    let mut items: Vec<Item> = Vec::new();
+    let mut sel_span = (0, 0);
+    for first in (0..rows.len()).step_by(cols) {
+        let has_sel = (first..first + cols).contains(&si);
+        if first > 0 {
+            items.push(Item::Gap);
+        }
+        let top = items.len();
+        for line in 0..CARD_H {
+            items.push(Item::Cards { first, line });
+        }
+        if has_sel && app.detail {
+            items.push(Item::Gap);
+            for l in panel(app, rows[si], w) {
+                items.push(Item::Panel(l));
             }
-            out.push(Out { line: Line::raw(""), row: j, head: false });
+        }
+        if has_sel {
+            sel_span = (top, items.len() - 1);
         }
     }
 
-    // Keep the selected row, and as much of its tools as fits, in view.
+    // Keep the selected card, and as much of its open tools as fits, in view.
     let h = r.height as usize;
-    let first = out.iter().position(|o| o.row == si).unwrap_or(0);
-    let last = out.iter().rposition(|o| o.row == si).unwrap_or(first);
-    if first < app.scroll {
-        app.scroll = first;
-    } else if last >= app.scroll + h {
-        app.scroll = (last + 1 - h).min(first);
+    let (top, bottom) = sel_span;
+    if top < app.scroll {
+        app.scroll = top;
+    } else if bottom >= app.scroll + h {
+        app.scroll = (bottom + 1 - h).min(top);
     }
-    app.scroll = app.scroll.min(out.len().saturating_sub(h));
+    app.scroll = app.scroll.min(items.len().saturating_sub(h));
 
     app.hits.facts_area = r;
-    for (i, o) in out.iter().skip(app.scroll).take(h).enumerate() {
-        let y = r.y + i as u16;
-        let row = Rect { x: r.x, y, width: r.width, height: 1 };
-        if o.row == si {
-            fill(f.buffer_mut(), row, if z1 { ROW_ON } else { ROW_IDLE });
+    for (i, item) in items.iter().enumerate().skip(app.scroll).take(h) {
+        let y = r.y + (i - app.scroll) as u16;
+        match item {
+            Item::Gap => {}
+            Item::Panel(l) => {
+                let row = Rect { x: r.x, y, width: r.width, height: 1 };
+                fill(f.buffer_mut(), row, WELL);
+                f.render_widget(l.clone(), row);
+            }
+            Item::Cards { first, line } => {
+                for (k, j) in (*first..(*first + cols).min(rows.len())).enumerate() {
+                    let x = r.x + (k * (card_w + CARD_GAP)) as u16;
+                    let cell = Rect { x, y, width: card_w as u16, height: 1 };
+                    let on = j == si;
+                    let bg = match (on, z1) {
+                        (true, true) => CARD_SEL,
+                        (true, false) => CARD_SEL_IDLE,
+                        _ => CARD,
+                    };
+                    fill(f.buffer_mut(), cell, bg);
+                    f.render_widget(card_line(app, rows[j], *line, card_w, on, z1), cell);
+                    if *line == 0 {
+                        let full = Rect { x, y, width: card_w as u16, height: CARD_H as u16 };
+                        app.hits.cards.push((full, j));
+                    }
+                }
+            }
         }
-        if o.head {
-            app.hits.rows.push((y, o.row));
+    }
+    if items.len() > h {
+        let pos = r.y + ((app.scroll * (h - 1)) / items.len().saturating_sub(h).max(1)).min(h - 1) as u16;
+        let sx = (r.right() + 1).min(f.area().right() - 1);
+        f.buffer_mut()[(sx, pos)].set_symbol("▐").set_fg(c(CARD));
+    }
+}
+
+/// A card: label and mark, then the value over up to two lines, then how many more tools.
+fn card_line(app: &App, fi: usize, line: usize, w: usize, on: bool, z1: bool) -> Line<'static> {
+    let fact = &app.facts[fi];
+    let keys: Vec<(usize, usize)> = (0..fact.tools.len()).map(|ti| (fi, ti)).collect();
+    let (main_t, val, val_c) = row_value(app, fi);
+    let lead = match (worst(app, &keys), mark(app, fi, main_t)) {
+        (Some(wm), m) if wm.rank >= 3 && wm.rank > m.rank => wm,
+        (_, m) => m,
+    };
+    let bar = if on && z1 {
+        Span::styled("▌", st(CYAN))
+    } else if on {
+        Span::styled("▌", st(META))
+    } else {
+        Span::raw(" ")
+    };
+    let inner = w.saturating_sub(4);
+    let more = if fact.tools.len() > 1 { format!("+{} tools", fact.tools.len() - 1) } else { String::new() };
+    let meta_c = if on { LABEL } else { META };
+    let label_c = if on && z1 { FG } else { LABEL };
+    let val_style = if on && z1 && val_c == FG { st(HI).add_modifier(Modifier::BOLD) } else { st(val_c) };
+    let parts = wrap_words(&val, inner);
+    match line {
+        0 => {
+            let m = lead.m.trim().to_string();
+            let gap = inner.saturating_sub(width(fact.name) + width(&m));
+            Line::from(vec![
+                bar,
+                Span::raw(" "),
+                Span::styled(fit(fact.name, inner.saturating_sub(2)), st(label_c)),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(m, st(lead.color)),
+            ])
         }
-        f.render_widget(o.line.clone(), row);
+        1 => Line::from(vec![bar, Span::raw(" "), Span::styled(fit(parts.first().map(String::as_str).unwrap_or(""), inner), val_style)]),
+        _ => {
+            let room = inner.saturating_sub(if more.is_empty() { 0 } else { width(&more) + 2 });
+            let rest = if parts.len() > 1 { parts[1..].join(" ") } else { String::new() };
+            let rest = fit(&rest, room);
+            let gap = inner.saturating_sub(width(&rest) + width(&more));
+            Line::from(vec![bar, Span::raw(" "), Span::styled(rest, val_style), Span::raw(" ".repeat(gap)), Span::styled(more, st(meta_c))])
+        }
     }
-    if out.len() > h {
-        // A thin scroll hint on the right edge.
-        let pos = r.y + ((app.scroll * (h - 1)) / out.len().saturating_sub(h).max(1)).min(h - 1) as u16;
-        f.buffer_mut()[(r.right(), pos)].set_symbol("▐").set_fg(c(RULE));
+}
+
+/// The open fact's tools: each raw command, what it printed, and how it ended.
+fn panel(app: &App, fi: usize, w: usize) -> Vec<Line<'static>> {
+    let fact = &app.facts[fi];
+    let pad2 = "  ";
+    let inner = w.saturating_sub(4).max(10);
+    let mut out = vec![Line::raw("")];
+    let mut used: Vec<u32> = Vec::new();
+    for ti in 0..fact.tools.len() {
+        let tool = &fact.tools[ti];
+        let name = tool_name(tool.cmd);
+        let color = tool_color(name)
+            .filter(|c| !used.contains(c))
+            .unwrap_or_else(|| *PALETTE.iter().find(|c| !used.contains(c)).unwrap_or(&PALETTE[ti % PALETTE.len()]));
+        used.push(color);
+        let run = &app.runs[fi][ti];
+        let tm = mark(app, fi, ti);
+        let meta = match &run.last {
+            Some(d) => match d.rc {
+                Some(rc) => format!("exit {rc} · {} ms · {}", d.ms, d.at),
+                None => format!("{} ms · {}", d.ms, d.at),
+            },
+            None => String::new(),
+        };
+        let head_w = 2 + 2 + width(name) + 1 + 2;
+        let meta = fit(&meta, w.saturating_sub(head_w + 2));
+        let gap = w.saturating_sub(head_w + width(&meta) + 2);
+        out.push(Line::from(vec![
+            Span::raw(pad2),
+            Span::styled("■ ", st(color)),
+            Span::styled(name.to_string(), st(color).add_modifier(Modifier::BOLD)),
+            Span::raw(" "),
+            Span::styled(format!("{:<2}", tm.m.trim()), st(tm.color)),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(meta, st(META)),
+            Span::raw(pad2),
+        ]));
+        let body = "    ";
+        for (k, l) in wrap(&format!("$ {}", tool.cmd), inner - 2).into_iter().enumerate() {
+            let l = if k == 0 { l } else { format!("  {l}") };
+            out.push(Line::from(vec![Span::raw(body), Span::styled(l, st(LABEL))]));
+        }
+        match &run.last {
+            Some(d) => {
+                let text = if !d.out.trim().is_empty() { d.out.trim_end().to_string() } else { d.err.trim_end().to_string() };
+                let text_c = if d.out.trim().is_empty() && !d.err.trim().is_empty() { RED } else { FG };
+                let text = if text.is_empty() { "(no output)".to_string() } else { text };
+                let all = clip(&text, inner - 2);
+                let n = all.len();
+                for l in all.into_iter().take(MAX_OUT) {
+                    out.push(Line::from(vec![Span::raw(body), Span::styled(l, st(text_c))]));
+                }
+                if n > MAX_OUT {
+                    out.push(Line::from(vec![Span::raw(body), Span::styled(format!("… {} more lines", n - MAX_OUT), st(META))]));
+                }
+                let note = match &d.kind {
+                    Kind::Ok(v) => v.warn.as_ref().map(|why| (format!("! {why}"), AMBER)),
+                    Kind::Unknown(why) => Some((format!("? {why}"), AMBER)),
+                    Kind::Failed(why) if facts::first(&text) == Some(why.trim()) => None,
+                    Kind::Failed(why) => Some((format!("✗ {why}"), RED)),
+                };
+                if let Some((note, nc)) = note {
+                    for l in wrap(&note, inner - 2) {
+                        out.push(Line::from(vec![Span::raw(body), Span::styled(l, st(nc))]));
+                    }
+                }
+            }
+            None => {
+                let (v, vc) = tool_value(app, fi, ti);
+                out.push(Line::from(vec![Span::raw(body), Span::styled(v, st(vc))]));
+            }
+        }
+        out.push(Line::raw(""));
     }
+    out
 }

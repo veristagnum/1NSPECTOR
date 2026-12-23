@@ -613,7 +613,7 @@ fn loadavg(s: &str) -> Option<Val> {
     if w.len() < 3 {
         return None;
     }
-    ok(format!("{} · {} · {}  (1, 5, 15 min)", w[0], w[1], w[2]))
+    ok(format!("{} · {} · {}  (1,\u{a0}5,\u{a0}15\u{a0}min)", w[0], w[1], w[2]))
 }
 
 fn usage(busy: f64, user: f64, sys: f64) -> Option<Val> {
