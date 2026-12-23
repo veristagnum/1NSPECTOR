@@ -10,7 +10,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::app::{App, Kind, Phase, Zone};
+use crate::app::{App, Focus, Kind, Phase};
 use crate::facts::{self, SECS};
 
 // ---------------------------------------------------------------- colours
@@ -21,7 +21,6 @@ use crate::facts::{self, SECS};
 const WELL: u32 = 0x0b0d10; // 232
 const APP: u32 = 0x1a1d22; // 234
 const CARD: u32 = 0x2e3238; // 236
-const CARD_SEL_IDLE: u32 = 0x383d45; // 237
 const CARD_SEL: u32 = 0x414752; // 238
 const FG: u32 = 0xd9dde3; // 253
 const HI: u32 = 0xf3f5f8; // 255
@@ -282,7 +281,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     let footer = Rect { x: area.x, y: area.bottom() - 1, width: area.width, height: 1 };
     let body = Rect { height: area.height - 1, ..area };
-    draw_footer(f, footer);
+    app.narrow = area.width < NARROW;
+    draw_footer(f, app, footer);
 
     if area.width < NARROW {
         // Narrow: sections become one row of tabs above the facts.
@@ -302,14 +302,27 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-fn draw_footer(f: &mut Frame, r: Rect) {
+fn draw_footer(f: &mut Frame, app: &App, r: Rect) {
+    let hints: &[(&str, &str)] = match (app.focus, app.narrow) {
+        (Focus::Sidebar, false) => &[("↑↓", "section"), ("→", "cards"), ("r", "re-run section")],
+        (Focus::Sidebar, true) => &[("←→", "section"), ("↓", "cards"), ("r", "re-run section")],
+        (Focus::Card(_), false) => &[("←→", "card"), ("↑↓", "row"), ("⏎", "open"), ("esc", "sections"), ("r", "re-run")],
+        (Focus::Card(_), true) => &[("←→", "card"), ("⏎", "open"), ("esc", "tabs"), ("r", "re-run")],
+        (Focus::Open(_), _) => &[("↑↓", "scroll"), ("←→", "other card"), ("⏎", "close"), ("r", "re-run")],
+    };
+    let mut spans = vec![Span::raw("  ")];
+    for (k, t) in hints {
+        spans.push(Span::styled(k.to_string(), st(CYAN).add_modifier(Modifier::BOLD)));
+        spans.push(Span::styled(format!(" {t}    "), st(META)));
+    }
     let key = |k: &'static str| Span::styled(k, st(CYAN).add_modifier(Modifier::BOLD));
     let txt = |t: &'static str| Span::styled(t, st(META));
-    let left = Line::from(vec![Span::raw("  "), key("↑↓"), txt(" move    "), key("←→"), txt(" out / in    "), key("r"), txt(" re-run")]);
+    let left = Line::from(spans);
+    let left_w = left.width() as u16;
     f.render_widget(left, r);
     let right = Line::from(vec![key("q"), txt(" quit  ")]);
     let w = right.width() as u16;
-    if r.width > w + 40 {
+    if r.width > w + left_w {
         f.render_widget(right, Rect { x: r.right() - w, width: w, ..r });
     }
 }
@@ -322,7 +335,7 @@ fn section_mark(app: &App, s: usize) -> Option<Mark> {
 
 /// The selected section is a tab on the content plane, joined to it on the right.
 fn draw_sections(f: &mut Frame, app: &mut App, r: Rect) {
-    let z0 = app.zone == Zone::Sections;
+    let z0 = app.focus == Focus::Sidebar;
     for (i, name) in SECS.iter().enumerate() {
         let y = r.y + 1 + i as u16;
         if y >= r.bottom() {
@@ -333,7 +346,11 @@ fn draw_sections(f: &mut Frame, app: &mut App, r: Rect) {
         if on {
             fill(f.buffer_mut(), row, APP);
         }
-        let bar = if on && z0 { Span::styled("▌", st(CYAN)) } else { Span::raw(" ") };
+        let bar = match (on, z0) {
+            (true, true) => Span::styled("▌", st(CYAN)),
+            (true, false) => Span::styled("▌", st(META)),
+            _ => Span::raw(" "),
+        };
         let name_style = match (on, z0) {
             (true, true) => st(HI).add_modifier(Modifier::BOLD),
             (true, false) => st(FG).add_modifier(Modifier::BOLD),
@@ -354,7 +371,7 @@ fn draw_sections(f: &mut Frame, app: &mut App, r: Rect) {
 }
 
 fn draw_tabs(f: &mut Frame, app: &mut App, r: Rect) {
-    let z0 = app.zone == Zone::Sections;
+    let z0 = app.focus == Focus::Sidebar;
     let mut x = r.x + 1;
     for (i, name) in SECS.iter().enumerate() {
         let on = i == app.sec;
@@ -388,12 +405,14 @@ enum Item {
 
 fn draw_facts(f: &mut Frame, app: &mut App, r: Rect) {
     let w = r.width as usize;
-    let z1 = app.zone == Zone::Facts;
     let rows = app.facts_in(app.sec);
-    let si = app.sel_idx();
+    let focused = app.card();
+    let si = focused.unwrap_or(usize::MAX);
+    let open = matches!(app.focus, Focus::Open(_));
     let n = rows.len().max(1);
     let cols = ((w + CARD_GAP) / (CARD_MIN + CARD_GAP)).clamp(1, 4).min(n);
     let card_w = (w - CARD_GAP * (cols - 1)) / cols;
+    app.cols = cols;
 
     let mut items: Vec<Item> = Vec::new();
     let mut sel_span = (0, 0);
@@ -406,7 +425,7 @@ fn draw_facts(f: &mut Frame, app: &mut App, r: Rect) {
         for line in 0..CARD_H {
             items.push(Item::Cards { first, line });
         }
-        if has_sel && app.detail {
+        if has_sel && open {
             items.push(Item::Gap);
             for l in panel(app, rows[si], w) {
                 items.push(Item::Panel(l));
@@ -417,15 +436,20 @@ fn draw_facts(f: &mut Frame, app: &mut App, r: Rect) {
         }
     }
 
-    // Keep the selected card, and as much of its open tools as fits, in view.
+    // Scroll the focused card, and as much of its open tools as fits, into view,
+    // but only when focus has just moved, so scrolling by hand is not undone.
     let h = r.height as usize;
-    let (top, bottom) = sel_span;
-    if top < app.scroll {
-        app.scroll = top;
-    } else if bottom >= app.scroll + h {
-        app.scroll = (bottom + 1 - h).min(top);
+    app.view_h = h;
+    app.max_scroll = items.len().saturating_sub(h);
+    if std::mem::take(&mut app.follow) && focused.is_some() {
+        let (top, bottom) = sel_span;
+        if top < app.scroll || bottom - top + 1 > h {
+            app.scroll = top;
+        } else if bottom >= app.scroll + h {
+            app.scroll = bottom + 1 - h;
+        }
     }
-    app.scroll = app.scroll.min(items.len().saturating_sub(h));
+    app.scroll = app.scroll.min(app.max_scroll);
 
     app.hits.facts_area = r;
     for (i, item) in items.iter().enumerate().skip(app.scroll).take(h) {
@@ -436,19 +460,16 @@ fn draw_facts(f: &mut Frame, app: &mut App, r: Rect) {
                 let row = Rect { x: r.x, y, width: r.width, height: 1 };
                 fill(f.buffer_mut(), row, WELL);
                 f.render_widget(l.clone(), row);
+                // The open card's focus bar runs down the panel's left edge.
+                f.buffer_mut()[(r.x, y)].set_symbol("▌").set_fg(c(CYAN));
             }
             Item::Cards { first, line } => {
                 for (k, j) in (*first..(*first + cols).min(rows.len())).enumerate() {
                     let x = r.x + (k * (card_w + CARD_GAP)) as u16;
                     let cell = Rect { x, y, width: card_w as u16, height: 1 };
                     let on = j == si;
-                    let bg = match (on, z1) {
-                        (true, true) => CARD_SEL,
-                        (true, false) => CARD_SEL_IDLE,
-                        _ => CARD,
-                    };
-                    fill(f.buffer_mut(), cell, bg);
-                    f.render_widget(card_line(app, rows[j], *line, card_w, on, z1), cell);
+                    fill(f.buffer_mut(), cell, if on { CARD_SEL } else { CARD });
+                    f.render_widget(card_line(app, rows[j], *line, card_w, on), cell);
                     if *line == 0 {
                         let full = Rect { x, y, width: card_w as u16, height: CARD_H as u16 };
                         app.hits.cards.push((full, j));
@@ -465,7 +486,7 @@ fn draw_facts(f: &mut Frame, app: &mut App, r: Rect) {
 }
 
 /// A card: label and mark, then the value over up to two lines, then how many more tools.
-fn card_line(app: &App, fi: usize, line: usize, w: usize, on: bool, z1: bool) -> Line<'static> {
+fn card_line(app: &App, fi: usize, line: usize, w: usize, on: bool) -> Line<'static> {
     let fact = &app.facts[fi];
     let keys: Vec<(usize, usize)> = (0..fact.tools.len()).map(|ti| (fi, ti)).collect();
     let (main_t, val, val_c) = row_value(app, fi);
@@ -473,18 +494,12 @@ fn card_line(app: &App, fi: usize, line: usize, w: usize, on: bool, z1: bool) ->
         (Some(wm), m) if wm.rank >= 3 && wm.rank > m.rank => wm,
         (_, m) => m,
     };
-    let bar = if on && z1 {
-        Span::styled("▌", st(CYAN))
-    } else if on {
-        Span::styled("▌", st(META))
-    } else {
-        Span::raw(" ")
-    };
+    let bar = if on { Span::styled("▌", st(CYAN)) } else { Span::raw(" ") };
     let inner = w.saturating_sub(4);
     let more = if fact.tools.len() > 1 { format!("+{} tools", fact.tools.len() - 1) } else { String::new() };
     let meta_c = if on { LABEL } else { META };
-    let label_c = if on && z1 { FG } else { LABEL };
-    let val_style = if on && z1 && val_c == FG { st(HI).add_modifier(Modifier::BOLD) } else { st(val_c) };
+    let label_c = if on { FG } else { LABEL };
+    let val_style = if on && val_c == FG { st(HI).add_modifier(Modifier::BOLD) } else { st(val_c) };
     let parts = wrap_words(&val, inner);
     match line {
         0 => {
