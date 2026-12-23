@@ -19,15 +19,18 @@ The first run builds the tool with Cargo (about a minute). If Rust is not instal
 
 To run it from anywhere: `ln -s "$PWD/1nspector" /usr/local/bin/1nspector`.
 
-| Key | What it does |
-| --- | --- |
-| `↑` `↓` | Move within the current column: sections on the left, or the fact cards on the right in reading order |
-| `→` / `Enter` | Go into the facts, then open the selected card: its raw commands, output, exit code and time show below its row, and follow the selection |
-| `←` / `Esc` | Close the fact, then go back out to the sections |
-| `r` | Run again. Inside a fact this also runs its network tests, which send packets and never run on their own |
-| `q` | Quit |
+| Key | Sections | A card | An open card |
+| --- | --- | --- | --- |
+| `↑` `↓` | Pick a section | The card above / below | Scroll its tools |
+| `←` `→` | Jump to the last / first card | Previous / next card. Past the first or last card, back to the sections | Same, and the open panel follows |
+| `Enter` | Go to the first card | Open it: each raw command, its output, exit code and time show below its row | Close it |
+| `Esc` | | Back to the sections | Close it |
+| `r` | Run the section again | Run this fact again, including its network tests | Same |
+| `q` | Quit | Quit | Quit |
 
-The mouse works too: hovering over a column makes the arrow keys act there, and clicking selects or opens.
+In a narrow window the sections become a row of tabs on top: there `←` `→` pick a section and `↓` goes to the cards.
+
+The mouse works too: hovering moves the focus, clicking a card opens or closes it, and the wheel scrolls.
 
 `./1nspector --plain` runs every check once and prints the results, with `--probe` to include the network tests.
 

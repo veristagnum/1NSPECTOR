@@ -43,11 +43,13 @@ pub struct Run {
     pub last: Option<Done>,
 }
 
-/// Where the arrow keys act: 0 is the section list, 1 is the facts.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Zone {
-    Sections,
-    Facts,
+/// The one thing the keys act on. Card indexes count within the current section.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Focus {
+    Sidebar,
+    Card(usize),
+    /// The card with its tools shown below its row.
+    Open(usize),
 }
 
 /// Screen positions from the last draw, for the mouse.
@@ -66,11 +68,16 @@ pub struct App {
     tx: Sender<(Key, Outcome)>,
     rx: Receiver<(Key, Outcome)>,
     pub sec: usize,
-    pub zone: Zone,
-    pub sel: [usize; SECS.len()],
-    /// The selected fact is open: its tools show below its row of cards.
-    pub detail: bool,
+    pub focus: Focus,
     pub scroll: usize,
+    /// Set when focus moves, so the next draw scrolls the focused card into view.
+    pub follow: bool,
+    /// From the last draw: cards per row, whether sections are tabs on top,
+    /// how far the facts can scroll, and how tall the facts view is.
+    pub cols: usize,
+    pub narrow: bool,
+    pub max_scroll: usize,
+    pub view_h: usize,
     pub quit: bool,
     pub hits: Hits,
 }
@@ -91,10 +98,13 @@ impl App {
             tx,
             rx,
             sec: 0,
-            zone: Zone::Sections,
-            sel: [0; SECS.len()],
-            detail: false,
+            focus: Focus::Sidebar,
             scroll: 0,
+            follow: false,
+            cols: 3,
+            narrow: false,
+            max_scroll: 0,
+            view_h: 20,
             quit: false,
             hits: Hits::default(),
         };
@@ -229,33 +239,81 @@ impl App {
         (0..self.facts.len()).filter(|&i| self.facts[i].sec == sec).collect()
     }
 
-    pub fn sel_idx(&self) -> usize {
-        let n = self.facts_in(self.sec).len();
-        self.sel[self.sec].min(n.saturating_sub(1))
+    /// The card that has focus, open or not.
+    pub fn card(&self) -> Option<usize> {
+        match self.focus {
+            Focus::Card(i) | Focus::Open(i) => Some(i),
+            Focus::Sidebar => None,
+        }
     }
 
-    pub fn sel_fact(&self) -> Option<usize> {
-        self.facts_in(self.sec).get(self.sel_idx()).copied()
+    fn card_fact(&self) -> Option<usize> {
+        self.card().and_then(|i| self.facts_in(self.sec).get(i).copied())
+    }
+
+    fn set_focus(&mut self, f: Focus) {
+        if f != self.focus {
+            self.focus = f;
+            self.follow = true;
+        }
     }
 
     fn set_sec(&mut self, s: usize) {
         if s != self.sec {
             self.sec = s;
             self.scroll = 0;
-            self.detail = false;
+        }
+        if matches!(self.focus, Focus::Open(_)) {
+            self.set_focus(Focus::Sidebar);
         }
     }
 
-    fn up_down(&mut self, d: isize) {
-        match self.zone {
-            Zone::Sections => {
-                let s = (self.sec as isize + d).clamp(0, SECS.len() as isize - 1) as usize;
-                self.set_sec(s);
+    fn scroll_by(&mut self, d: isize) {
+        self.scroll = (self.scroll as isize + d).clamp(0, self.max_scroll as isize) as usize;
+    }
+
+    /// ← and →: walk the cards in reading order; past either end, back to the sections.
+    fn walk(&mut self, d: isize) {
+        let n = self.facts_in(self.sec).len() as isize;
+        if n == 0 {
+            return;
+        }
+        let open = matches!(self.focus, Focus::Open(_));
+        match self.card() {
+            None => self.set_focus(Focus::Card(if d > 0 { 0 } else { n as usize - 1 })),
+            Some(i) => {
+                let j = i as isize + d;
+                if j < 0 || j >= n {
+                    self.set_focus(Focus::Sidebar);
+                } else if open {
+                    self.set_focus(Focus::Open(j as usize));
+                } else {
+                    self.set_focus(Focus::Card(j as usize));
+                }
             }
-            Zone::Facts => {
-                let n = self.facts_in(self.sec).len() as isize;
-                self.sel[self.sec] = (self.sel_idx() as isize + d).clamp(0, (n - 1).max(0)) as usize;
+        }
+    }
+
+    /// ↑ and ↓ on a card: the same column in the row above or below.
+    fn grid_row(&mut self, d: isize) {
+        let Some(i) = self.card() else { return };
+        let n = self.facts_in(self.sec).len();
+        let cols = self.cols.max(1);
+        let row = i / cols;
+        if d < 0 {
+            if row == 0 {
+                if self.narrow {
+                    self.set_focus(Focus::Sidebar);
+                }
+                return;
             }
+            self.set_focus(Focus::Card(i - cols));
+        } else {
+            let last_row = (n - 1) / cols;
+            if row == last_row {
+                return;
+            }
+            self.set_focus(Focus::Card((i + cols).min(n - 1)));
         }
     }
 
@@ -269,35 +327,41 @@ impl App {
             }
             return;
         }
-        match k.code {
-            KeyCode::Char('q') => self.quit = true,
-            KeyCode::Up | KeyCode::Char('k') => self.up_down(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.up_down(1),
-            KeyCode::Right | KeyCode::Char('l') => match self.zone {
-                Zone::Sections => self.zone = Zone::Facts,
-                Zone::Facts => self.detail = true,
-            },
-            KeyCode::Enter => match self.zone {
-                Zone::Sections => self.zone = Zone::Facts,
-                Zone::Facts => self.detail = !self.detail,
-            },
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc => {
-                if self.zone == Zone::Facts {
-                    if self.detail {
-                        self.detail = false;
-                    } else {
-                        self.zone = Zone::Sections;
-                    }
+        let n = self.facts_in(self.sec).len();
+        let last_sec = SECS.len() - 1;
+        match (self.focus, k.code) {
+            (_, KeyCode::Char('q')) => self.quit = true,
+
+            // Sections. Wide: ↑↓ pick a section. Narrow: the tabs are a row, so ←→ do.
+            (Focus::Sidebar, KeyCode::Up | KeyCode::Char('k')) if !self.narrow => self.set_sec(self.sec.saturating_sub(1)),
+            (Focus::Sidebar, KeyCode::Down | KeyCode::Char('j')) if !self.narrow => self.set_sec((self.sec + 1).min(last_sec)),
+            (Focus::Sidebar, KeyCode::Left | KeyCode::Char('h')) if self.narrow => self.set_sec(self.sec.saturating_sub(1)),
+            (Focus::Sidebar, KeyCode::Right | KeyCode::Char('l')) if self.narrow => self.set_sec((self.sec + 1).min(last_sec)),
+            (Focus::Sidebar, KeyCode::Down | KeyCode::Char('j') | KeyCode::Enter) if n > 0 => self.set_focus(Focus::Card(0)),
+            (Focus::Sidebar, KeyCode::Right | KeyCode::Char('l')) => self.walk(1),
+            (Focus::Sidebar, KeyCode::Left | KeyCode::Char('h')) => self.walk(-1),
+            (Focus::Sidebar, KeyCode::Char('r')) => self.rerun_section(),
+
+            // Cards.
+            (Focus::Card(_) | Focus::Open(_), KeyCode::Right | KeyCode::Char('l')) => self.walk(1),
+            (Focus::Card(_) | Focus::Open(_), KeyCode::Left | KeyCode::Char('h')) => self.walk(-1),
+            (Focus::Card(_), KeyCode::Up | KeyCode::Char('k')) => self.grid_row(-1),
+            (Focus::Card(_), KeyCode::Down | KeyCode::Char('j')) => self.grid_row(1),
+            (Focus::Card(i), KeyCode::Enter) => self.set_focus(Focus::Open(i)),
+            (Focus::Card(_), KeyCode::Esc) => self.set_focus(Focus::Sidebar),
+
+            // An open card: ↑↓ scroll its tools, Enter or Esc close it.
+            (Focus::Open(_), KeyCode::Up | KeyCode::Char('k')) => self.scroll_by(-1),
+            (Focus::Open(_), KeyCode::Down | KeyCode::Char('j')) => self.scroll_by(1),
+            (Focus::Open(_), KeyCode::PageUp) => self.scroll_by(-(self.view_h as isize - 2).max(1)),
+            (Focus::Open(_), KeyCode::PageDown | KeyCode::Char(' ')) => self.scroll_by((self.view_h as isize - 2).max(1)),
+            (Focus::Open(i), KeyCode::Enter | KeyCode::Esc) => self.set_focus(Focus::Card(i)),
+
+            (Focus::Card(_) | Focus::Open(_), KeyCode::Char('r')) => {
+                if let Some(fi) = self.card_fact() {
+                    self.rerun_fact(fi);
                 }
             }
-            KeyCode::Char('r') => match self.zone {
-                Zone::Sections => self.rerun_section(),
-                Zone::Facts => {
-                    if let Some(fi) = self.sel_fact() {
-                        self.rerun_fact(fi);
-                    }
-                }
-            },
             _ => {}
         }
     }
@@ -308,29 +372,26 @@ impl App {
         let section = self.hits.sections.iter().find(|(r, _)| inside(*r)).map(|(_, i)| *i);
         let in_facts = inside(self.hits.facts_area);
         let card = self.hits.cards.iter().find(|(r, _)| inside(*r)).map(|(_, j)| *j);
+        let open = matches!(self.focus, Focus::Open(_));
         match m.kind {
-            MouseEventKind::Moved => {
+            MouseEventKind::Moved if !open => {
                 if section.is_some() {
-                    self.zone = Zone::Sections;
-                } else if in_facts {
-                    self.zone = Zone::Facts;
+                    self.set_focus(Focus::Sidebar);
+                } else if let Some(j) = card {
+                    self.set_focus(Focus::Card(j));
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some(s) = section {
                     self.set_sec(s);
-                    self.zone = Zone::Sections;
+                    self.set_focus(Focus::Sidebar);
                 } else if let Some(j) = card {
-                    if self.zone == Zone::Facts && self.sel_idx() == j {
-                        self.detail = !self.detail;
-                    } else {
-                        self.sel[self.sec] = j;
-                        self.zone = Zone::Facts;
-                    }
+                    let f = if self.focus == Focus::Open(j) { Focus::Card(j) } else { Focus::Open(j) };
+                    self.set_focus(f);
                 }
             }
-            MouseEventKind::ScrollDown => self.up_down(1),
-            MouseEventKind::ScrollUp => self.up_down(-1),
+            MouseEventKind::ScrollDown if in_facts => self.scroll_by(3),
+            MouseEventKind::ScrollUp if in_facts => self.scroll_by(-3),
             _ => {}
         }
     }
@@ -355,4 +416,112 @@ fn not_installed(err: &str) -> String {
         }
     }
     "not installed".into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::crossterm::event::KeyEvent;
+
+    fn press(app: &mut App, keys: &[KeyCode]) {
+        for k in keys {
+            app.key(KeyEvent::from(*k));
+        }
+    }
+
+    fn app(cols: usize, narrow: bool) -> App {
+        let mut a = App::new();
+        a.cols = cols;
+        a.narrow = narrow;
+        a
+    }
+
+    use KeyCode::{Down, Enter, Esc, Left, Right, Up};
+
+    #[test]
+    fn right_walks_the_cards_and_returns_to_the_sections() {
+        let mut a = app(3, false);
+        assert_eq!(a.facts_in(0).len(), 4);
+        press(&mut a, &[Right]);
+        assert_eq!(a.focus, Focus::Card(0));
+        press(&mut a, &[Right, Right, Right]);
+        assert_eq!(a.focus, Focus::Card(3));
+        press(&mut a, &[Right]);
+        assert_eq!(a.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn left_is_a_ring_too() {
+        let mut a = app(3, false);
+        press(&mut a, &[Left]);
+        assert_eq!(a.focus, Focus::Card(3));
+        press(&mut a, &[Left, Left, Left]);
+        assert_eq!(a.focus, Focus::Card(0));
+        press(&mut a, &[Left]);
+        assert_eq!(a.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn up_down_move_by_grid_row() {
+        let mut a = app(3, false);
+        press(&mut a, &[Right, Right, Down]);
+        assert_eq!(a.focus, Focus::Card(3), "OS has no card below, so the last card");
+        press(&mut a, &[Up]);
+        assert_eq!(a.focus, Focus::Card(0));
+        press(&mut a, &[Up]);
+        assert_eq!(a.focus, Focus::Card(0), "no-op at the top edge");
+    }
+
+    #[test]
+    fn the_panel_follows_and_esc_steps_out() {
+        let mut a = app(3, false);
+        press(&mut a, &[Right, Enter]);
+        assert_eq!(a.focus, Focus::Open(0));
+        press(&mut a, &[Right]);
+        assert_eq!(a.focus, Focus::Open(1));
+        press(&mut a, &[Esc]);
+        assert_eq!(a.focus, Focus::Card(1));
+        press(&mut a, &[Esc]);
+        assert_eq!(a.focus, Focus::Sidebar);
+        press(&mut a, &[Esc]);
+        assert_eq!(a.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn walking_past_the_end_closes_the_panel() {
+        let mut a = app(3, false);
+        press(&mut a, &[Right, Enter, Right, Right, Right, Right]);
+        assert_eq!(a.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn nothing_is_remembered_across_sections() {
+        let mut a = app(3, false);
+        press(&mut a, &[Down, Right, Right, Esc, Up, Right]);
+        assert_eq!(a.sec, 0);
+        assert_eq!(a.focus, Focus::Card(0));
+    }
+
+    #[test]
+    fn open_panel_scrolls_by_hand() {
+        let mut a = app(3, false);
+        press(&mut a, &[Right, Enter]);
+        a.max_scroll = 10;
+        press(&mut a, &[Down, Down, Down, Down, Down]);
+        assert_eq!(a.scroll, 5);
+        assert_eq!(a.focus, Focus::Open(0));
+        press(&mut a, &[Enter]);
+        assert_eq!(a.focus, Focus::Card(0));
+    }
+
+    #[test]
+    fn narrow_tabs() {
+        let mut a = app(1, true);
+        press(&mut a, &[Right]);
+        assert_eq!((a.sec, a.focus), (1, Focus::Sidebar));
+        press(&mut a, &[Down]);
+        assert_eq!(a.focus, Focus::Card(0));
+        press(&mut a, &[Up]);
+        assert_eq!(a.focus, Focus::Sidebar);
+    }
 }
