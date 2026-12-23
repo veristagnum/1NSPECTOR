@@ -4,13 +4,14 @@
 //! shell command that a person could type themselves, plus a small parser
 //! that turns its output into a short, human-readable value.
 
-pub const SECS: [&str; 5] = ["System", "CPU", "Memory", "Disk", "Network"];
+pub const SECS: [&str; 6] = ["System", "CPU", "Memory", "Disk", "Network", "Services"];
 
 const SYSTEM: usize = 0;
 const CPU: usize = 1;
 const MEMORY: usize = 2;
 const DISK: usize = 3;
 const NETWORK: usize = 4;
+const SERVICES: usize = 5;
 
 /// A value read from a tool's output, with an optional reason to take a look.
 #[derive(Clone, Debug)]
@@ -56,14 +57,93 @@ pub struct Fact {
     pub sec: usize,
     pub name: &'static str,
     pub tools: Vec<Tool>,
+    /// A shell test: the fact only shows on machines where it succeeds,
+    /// so a machine without Docker simply has no Docker cards.
+    pub needs: Option<&'static str>,
+}
+
+impl Fact {
+    fn when(mut self, test: &'static str) -> Self {
+        self.needs = Some(test);
+        self
+    }
 }
 
 fn f(sec: usize, name: &'static str, tools: Vec<Tool>) -> Fact {
-    Fact { sec, name, tools }
+    Fact { sec, name, tools, needs: None }
 }
 
 pub fn all() -> Vec<Fact> {
-    if cfg!(target_os = "macos") { mac() } else { linux() }
+    let mut facts = if cfg!(target_os = "macos") { mac() } else { linux() };
+    facts.extend(anywhere());
+    present(facts)
+}
+
+/// Keep the facts whose `needs` test passes, checked in one shell run.
+fn present(facts: Vec<Fact>) -> Vec<Fact> {
+    let script: String = facts.iter().enumerate().filter_map(|(i, f)| f.needs.map(|t| format!("if {t}; then echo {i}; fi\n"))).collect();
+    if script.is_empty() {
+        return facts;
+    }
+    let out = crate::run::run(&script, std::time::Duration::from_secs(5)).out;
+    let ok: Vec<usize> = out.lines().filter_map(|l| l.trim().parse().ok()).collect();
+    facts.into_iter().enumerate().filter(|(i, f)| f.needs.is_none() || ok.contains(i)).map(|(_, f)| f).collect()
+}
+
+const HAS_DOCKER: &str = "command -v docker >/dev/null 2>&1";
+/// Container cards only make sense when the engine answers.
+const DOCKER_UP: &str = "command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1";
+
+/// Service managers and container tools that can be on any machine.
+fn anywhere() -> Vec<Fact> {
+    vec![
+        f(SERVICES, "Docker engine", vec![t("docker info --format '{{.ServerVersion}}|{{.ContainersRunning}}|{{.Images}}'", |s| {
+            let w: Vec<&str> = first(s)?.split('|').collect();
+            ok(format!("v{} · {} running · {} image(s)", w.first()?, w.get(1)?, w.get(2)?))
+        })])
+        .when(HAS_DOCKER),
+        f(SERVICES, "Containers", vec![
+            t("docker ps --format '{{.Names}}  {{.Status}}'", containers),
+            t("docker ps --all --filter status=exited --format '{{.Names}}  {{.Status}}'", |s| match lines(s).count() {
+                0 => ok("none stopped"),
+                n => ok(format!("{n} stopped")),
+            }),
+        ])
+        .when(DOCKER_UP),
+        f(SERVICES, "Compose", vec![t("docker compose ls", |s| match rows(s) {
+            r if r.is_empty() => ok("no projects running"),
+            r => ok(format!("{} project(s): {}", r.len(), names(&r, 3))),
+        })])
+        .when("docker compose version >/dev/null 2>&1 && docker info >/dev/null 2>&1"),
+        f(SERVICES, "Podman", vec![t("podman ps --format '{{.Names}}  {{.Status}}'", containers)]).when("command -v podman >/dev/null 2>&1"),
+        f(SERVICES, "OpenShell", vec![
+            t("openshell status", |s| ok(first(s)?)),
+            t("openshell gateway list", |s| match rows(s).len() {
+                0 => warn("no gateway registered", "OpenShell has no registered gateway."),
+                n => ok(format!("{n} gateway(s)")),
+            }),
+        ])
+        .when("command -v openshell >/dev/null 2>&1"),
+        f(SERVICES, "Sandboxes", vec![t("openshell sandbox list", |s| match rows(s) {
+            r if r.is_empty() => ok("none"),
+            r => ok(format!("{}: {}", r.len(), names(&r, 3))),
+        })])
+        .when("command -v openshell >/dev/null 2>&1"),
+        // Windows services, seen from WSL. 1nspector does not run natively on Windows yet.
+        f(SERVICES, "Windows", vec![
+            t("powershell.exe -NoProfile -Command \"(Get-Service | Where-Object Status -eq 'Running').Count\"", |s| {
+                ok(format!("{} services running", first(s)?))
+            }),
+            t(
+                "powershell.exe -NoProfile -Command \"Get-Service | Where-Object { $_.StartType -eq 'Automatic' -and $_.Status -ne 'Running' } | Select-Object -ExpandProperty Name\"",
+                |s| match lines(s).collect::<Vec<_>>() {
+                    v if v.is_empty() => ok("every automatic service is running"),
+                    v => warn(format!("{} automatic but stopped", v.len()), format!("Set to start automatically but not running: {}", v.join(", "))),
+                },
+            ),
+        ])
+        .when("command -v powershell.exe >/dev/null 2>&1"),
+    ]
 }
 
 // ---------------------------------------------------------------- macOS
@@ -271,6 +351,16 @@ fn mac() -> Vec<Fact> {
                 t("curl -sS -o /dev/null -m 8 -w '%{http_code} %{time_total}s' https://www.apple.com", curl).probe(),
             ],
         ),
+        f(
+            SERVICES,
+            "launchd",
+            vec![t("launchctl list", |s| {
+                let r = rows(s);
+                let running = r.iter().filter(|l| l.split_whitespace().next().is_some_and(|p| p != "-")).count();
+                ok(format!("{running} running · {} loaded", r.len()))
+            })],
+        ),
+        f(SERVICES, "Homebrew", vec![t("brew services list", brew_services)]).when("command -v brew >/dev/null 2>&1"),
     ]
 }
 
@@ -474,10 +564,99 @@ fn linux() -> Vec<Fact> {
                 t("curl -sS -o /dev/null -m 8 -w '%{http_code} %{time_total}s' https://www.apple.com", curl).probe(),
             ],
         ),
+        f(
+            SERVICES,
+            "Running",
+            vec![t("systemctl list-units --type=service --state=running --no-pager --no-legend --plain", |s| {
+                let r: Vec<&str> = lines(s).collect();
+                ok(format!("{} services", r.len()))
+            })],
+        )
+        .when(SYSTEMD),
+        f(
+            SERVICES,
+            "Failed",
+            vec![t("systemctl list-units --type=service --state=failed --no-pager --no-legend --plain", |s| {
+                let r: Vec<&str> = lines(s).collect();
+                if r.is_empty() {
+                    return ok("none");
+                }
+                let n: Vec<&str> = r.iter().filter_map(|l| l.split_whitespace().next()).map(|u| u.trim_end_matches(".service")).collect();
+                warn(format!("{}: {}", n.len(), n.join(", ")), "These services stopped with an error.")
+            })],
+        )
+        .when(SYSTEMD),
+        f(
+            SERVICES,
+            "Start at boot",
+            vec![t("systemctl list-unit-files --type=service --state=enabled --no-pager --no-legend", |s| {
+                ok(format!("{} services", lines(s).count()))
+            })],
+        )
+        .when(SYSTEMD),
+        f(
+            SERVICES,
+            "Services",
+            vec![t("service --status-all", |s| {
+                let up = s.lines().filter(|l| l.contains("[ + ]")).count();
+                let down = s.lines().filter(|l| l.contains("[ - ]")).count();
+                ok(format!("{up} running · {down} stopped"))
+            })],
+        )
+        .when("command -v service >/dev/null 2>&1 && [ ! -d /run/systemd/system ]"),
     ]
 }
 
 // ---------------------------------------------------------------- readers
+
+const SYSTEMD: &str = "[ -d /run/systemd/system ]";
+
+/// Output rows without a header line ("NAME …", "PID …", "Name …").
+fn rows(s: &str) -> Vec<&str> {
+    let mut l: Vec<&str> = lines(s).collect();
+    if l.first().is_some_and(|h| {
+        let w = h.split_whitespace().next().unwrap_or("");
+        w.len() > 1 && (w.chars().all(|c| c.is_ascii_uppercase()) || ["Name", "PID"].contains(&w))
+    }) {
+        l.remove(0);
+    }
+    l
+}
+
+/// The first word of up to `n` rows, then "…" if there are more.
+fn names(rows: &[&str], n: usize) -> String {
+    let mut out: Vec<&str> = rows.iter().take(n).filter_map(|r| r.split_whitespace().next()).collect();
+    if rows.len() > n {
+        out.push("…");
+    }
+    out.join(", ")
+}
+
+fn containers(s: &str) -> Option<Val> {
+    let r: Vec<&str> = lines(s).collect();
+    if r.is_empty() {
+        return ok("none running");
+    }
+    let bad: Vec<&str> =
+        r.iter().filter(|l| l.contains("(unhealthy)") || l.contains("Restarting")).filter_map(|l| l.split_whitespace().next()).collect();
+    let text = format!("{} running: {}", r.len(), names(&r, 3));
+    if !bad.is_empty() {
+        return warn(text, format!("Unhealthy or restarting: {}", bad.join(", ")));
+    }
+    ok(text)
+}
+
+fn brew_services(s: &str) -> Option<Val> {
+    let r = rows(s);
+    let status = |l: &&str| l.split_whitespace().nth(1).unwrap_or("").to_string();
+    let started = r.iter().filter(|l| status(l) == "started").count();
+    let errors: Vec<&str> = r.iter().filter(|l| status(l) == "error").filter_map(|l| l.split_whitespace().next()).collect();
+    let text = format!("{started} started · {} known", r.len());
+    if !errors.is_empty() {
+        return warn(text, format!("Failed to start: {}", errors.join(", ")));
+    }
+    ok(text)
+}
 
 fn ok(s: impl Into<String>) -> Option<Val> {
     Some(Val { text: s.into(), warn: None })
@@ -723,5 +902,11 @@ mod tests {
         assert_eq!(backup_stamp("2026-12-20-101010").unwrap(), "2026-12-20 10:10");
         assert_eq!(curl("200 0.312s").unwrap().text, "HTTP 200 · 0.31 s");
         assert_eq!(word_after("default via 10.0.0.1 dev eth0 proto dhcp", "via"), Some("10.0.0.1"));
+        assert_eq!(rows("NAME STATUS\nweb Up\n").len(), 1);
+        assert_eq!(rows("PID\tStatus\tLabel\n-\t0\tcom.a\n412\t0\tcom.b\n").len(), 2);
+        assert_eq!(containers("web  Up 2 hours\ndb  Up 3 hours (unhealthy)\n").unwrap().warn.unwrap(), "Unhealthy or restarting: db");
+        let b = brew_services("Name Status User File\npostgresql@16 started veris ~/x.plist\nredis error veris ~/y.plist\n").unwrap();
+        assert_eq!(b.text, "1 started · 2 known");
+        assert!(b.warn.is_some());
     }
 }

@@ -181,6 +181,7 @@ impl App {
                 }
                 Some(127) => Kind::Unknown(not_installed(&o.err)),
                 _ if o.err.contains("booted with systemd") => Kind::Unknown("systemd is not running here".into()),
+                _ if docker_down(&o.err) => Kind::Unknown("the Docker engine is not running".into()),
                 Some(126) => Kind::Unknown("not allowed to run".into()),
                 _ if denied(&o.err) => Kind::Unknown("needs admin or permission".into()),
                 _ if o.err.contains("unknown oid") => Kind::Unknown("not available on this machine".into()),
@@ -395,6 +396,11 @@ impl App {
             _ => {}
         }
     }
+}
+
+fn docker_down(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("cannot connect to the docker daemon") || (e.contains("docker") && e.contains("daemon is running"))
 }
 
 fn denied(err: &str) -> bool {
