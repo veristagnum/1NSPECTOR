@@ -21,8 +21,8 @@ To run it from anywhere: `ln -s "$PWD/1nspector" /usr/local/bin/1nspector`.
 
 | Key | What it does |
 | --- | --- |
-| `↑` `↓` | Move within the current column (sections on the left, facts on the right) |
-| `→` / `Enter` | Go into the facts, then open a fact to see each raw command, its output, exit code and time |
+| `↑` `↓` | Move within the current column: sections on the left, or the fact cards on the right in reading order |
+| `→` / `Enter` | Go into the facts, then open the selected card: its raw commands, output, exit code and time show below its row, and follow the selection |
 | `←` / `Esc` | Close the fact, then go back out to the sections |
 | `r` | Run again. Inside a fact this also runs its network tests, which send packets and never run on their own |
 | `q` | Quit |

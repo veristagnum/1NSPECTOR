@@ -55,7 +55,7 @@ pub enum Zone {
 pub struct Hits {
     pub sections: Vec<(Rect, usize)>,
     pub facts_area: Rect,
-    pub rows: Vec<(u16, usize)>,
+    pub cards: Vec<(Rect, usize)>,
 }
 
 pub struct App {
@@ -68,7 +68,8 @@ pub struct App {
     pub sec: usize,
     pub zone: Zone,
     pub sel: [usize; SECS.len()],
-    pub open: Vec<bool>,
+    /// The selected fact is open: its tools show below its row of cards.
+    pub detail: bool,
     pub scroll: usize,
     pub quit: bool,
     pub hits: Hits,
@@ -82,7 +83,6 @@ impl App {
             .map(|f| f.tools.iter().map(|t| Run { phase: if t.probe { Phase::NotTested } else { Phase::Idle }, last: None }).collect())
             .collect();
         let (tx, rx) = mpsc::channel();
-        let open = vec![false; facts.len()];
         let mut app = App {
             facts,
             runs,
@@ -93,7 +93,7 @@ impl App {
             sec: 0,
             zone: Zone::Sections,
             sel: [0; SECS.len()],
-            open,
+            detail: false,
             scroll: 0,
             quit: false,
             hits: Hits::default(),
@@ -234,7 +234,7 @@ impl App {
         self.sel[self.sec].min(n.saturating_sub(1))
     }
 
-    fn sel_fact(&self) -> Option<usize> {
+    pub fn sel_fact(&self) -> Option<usize> {
         self.facts_in(self.sec).get(self.sel_idx()).copied()
     }
 
@@ -242,6 +242,7 @@ impl App {
         if s != self.sec {
             self.sec = s;
             self.scroll = 0;
+            self.detail = false;
         }
     }
 
@@ -274,25 +275,18 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.up_down(1),
             KeyCode::Right | KeyCode::Char('l') => match self.zone {
                 Zone::Sections => self.zone = Zone::Facts,
-                Zone::Facts => {
-                    if let Some(fi) = self.sel_fact() {
-                        self.open[fi] = true;
-                    }
-                }
+                Zone::Facts => self.detail = true,
             },
             KeyCode::Enter => match self.zone {
                 Zone::Sections => self.zone = Zone::Facts,
-                Zone::Facts => {
-                    if let Some(fi) = self.sel_fact() {
-                        self.open[fi] = !self.open[fi];
-                    }
-                }
+                Zone::Facts => self.detail = !self.detail,
             },
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Esc => {
                 if self.zone == Zone::Facts {
-                    match self.sel_fact() {
-                        Some(fi) if self.open[fi] => self.open[fi] = false,
-                        _ => self.zone = Zone::Sections,
+                    if self.detail {
+                        self.detail = false;
+                    } else {
+                        self.zone = Zone::Sections;
                     }
                 }
             }
@@ -313,7 +307,7 @@ impl App {
         let inside = |r: Rect| x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
         let section = self.hits.sections.iter().find(|(r, _)| inside(*r)).map(|(_, i)| *i);
         let in_facts = inside(self.hits.facts_area);
-        let row = if in_facts { self.hits.rows.iter().find(|(ry, _)| *ry == y).map(|(_, j)| *j) } else { None };
+        let card = self.hits.cards.iter().find(|(r, _)| inside(*r)).map(|(_, j)| *j);
         match m.kind {
             MouseEventKind::Moved => {
                 if section.is_some() {
@@ -326,11 +320,9 @@ impl App {
                 if let Some(s) = section {
                     self.set_sec(s);
                     self.zone = Zone::Sections;
-                } else if let Some(j) = row {
+                } else if let Some(j) = card {
                     if self.zone == Zone::Facts && self.sel_idx() == j {
-                        if let Some(fi) = self.sel_fact() {
-                            self.open[fi] = !self.open[fi];
-                        }
+                        self.detail = !self.detail;
                     } else {
                         self.sel[self.sec] = j;
                         self.zone = Zone::Facts;
