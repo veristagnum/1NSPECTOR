@@ -372,14 +372,26 @@ fn draw_sections(f: &mut Frame, app: &mut App, r: Rect) {
 
 fn draw_tabs(f: &mut Frame, app: &mut App, r: Rect) {
     let z0 = app.focus == Focus::Sidebar;
-    let mut x = r.x + 1;
-    for (i, name) in SECS.iter().enumerate() {
-        let on = i == app.sec;
-        let m = section_mark(app, i);
-        let label = match &m {
+    let room = r.width.saturating_sub(1) as usize;
+    // Marks first; if the tabs do not fit, drop the marks, then start the row
+    // late enough that the current section is always on screen.
+    let with_marks: Vec<String> = SECS
+        .iter()
+        .enumerate()
+        .map(|(i, name)| match section_mark(app, i) {
             Some(m) => format!(" {name} {} ", m.m),
             None => format!(" {name} "),
-        };
+        })
+        .collect();
+    let total = |l: &[String]| l.iter().map(|x| width(x) + 1).sum::<usize>();
+    let labels = if total(&with_marks) <= room { with_marks } else { SECS.iter().map(|n| format!(" {n} ")).collect() };
+    let mut skip = 0;
+    while skip < app.sec && total(&labels[skip..=app.sec]) > room {
+        skip += 1;
+    }
+    let mut x = r.x + 1;
+    for (i, label) in labels.into_iter().enumerate().skip(skip) {
+        let on = i == app.sec;
         let w = width(&label) as u16;
         if x + w > r.right() {
             break;
@@ -409,6 +421,13 @@ fn draw_facts(f: &mut Frame, app: &mut App, r: Rect) {
     let focused = app.card();
     let si = focused.unwrap_or(usize::MAX);
     let open = matches!(app.focus, Focus::Open(_));
+    app.hits.facts_area = r;
+    if rows.is_empty() {
+        let note = "Nothing here: this machine has none of the tools this section looks for.";
+        f.render_widget(Line::styled(fit(note, w), st(META)), Rect { height: 1, ..r });
+        app.max_scroll = 0;
+        return;
+    }
     let n = rows.len().max(1);
     let cols = ((w + CARD_GAP) / (CARD_MIN + CARD_GAP)).clamp(1, 4).min(n);
     let card_w = (w - CARD_GAP * (cols - 1)) / cols;

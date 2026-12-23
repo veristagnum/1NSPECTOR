@@ -32,6 +32,16 @@ In a narrow window the sections become a row of tabs on top: there `←` `→` p
 
 The mouse works too: hovering moves the focus, clicking a card opens or closes it, and the wheel scrolls.
 
+## Services
+
+The Services section shows only what this machine actually has, and leaves out the rest:
+
+- **Linux:** systemd services (running, failed, starting at boot). On systems without systemd, it uses `service --status-all`.
+- **macOS:** launchd and Homebrew services.
+- **Docker** and **Podman:** the engine, running and stopped containers, and Compose projects.
+- **[NVIDIA OpenShell](https://docs.nvidia.com/openshell/):** gateway health, gateways and sandboxes.
+- **Windows services**, when run inside WSL, via `powershell.exe`. 1nspector does not run natively on Windows yet.
+
 `./1nspector --plain` runs every check once and prints the results, with `--probe` to include the network tests.
 
 ## Marks
