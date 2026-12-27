@@ -32,6 +32,15 @@ In a narrow window the sections become a row of tabs on top: there `←` `→` p
 
 The mouse works too: hovering moves the focus, clicking a card opens or closes it, and the wheel scrolls.
 
+## Reading the screen
+
+- The top line names the machine and counts the facts that need a look (`✗`, `?`, `!`).
+- Each card is one fact: its reading, a meter when the reading is a share of something (CPU busy, memory, swap, disk), and the names of the tools it came from.
+- An open card shows, for each tool, what it says, then the raw command and its output in a darker block, with the exit code and how long it took.
+- The accent colour only ever means "you are here": the current section while the keys act on the sections, otherwise the outline of the current card.
+
+Colours are 24-bit where the terminal supports them, and the 256-colour palette otherwise (Terminal.app, most ssh sessions).
+
 ## Services
 
 The Services section shows only what this machine actually has, and leaves out the rest:

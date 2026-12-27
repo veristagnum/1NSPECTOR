@@ -24,10 +24,12 @@ Usage:
                        also run the network tests that send packets
 
 Keys:
-  ↑ ↓   move within the current column
-  → ←   go in / come back out (open a fact to see the raw commands)
-  r     run again (inside a fact, this also runs its network tests)
-  q     quit
+  ↑ ↓     pick a section; on a card, the card above or below; in an open card, scroll
+  ← →     walk the cards; past the first or last one, back to the sections
+  Enter   open a card to see each raw command and its output, or close it
+  Esc     close the card, then go back to the sections
+  r       run again (on a card, this also runs its network tests)
+  q       quit
 ";
 
 fn main() -> io::Result<()> {
@@ -54,6 +56,7 @@ fn main() -> io::Result<()> {
     execute!(io::stdout(), EnableMouseCapture, SetTitle(format!("{host} — 1nspector")))?;
     let result = (|| -> io::Result<()> {
         let mut app = App::new();
+        app.host = host;
         loop {
             app.tick();
             terminal.draw(|f| ui::draw(f, &mut app))?;
