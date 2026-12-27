@@ -80,6 +80,8 @@ pub struct App {
     pub view_h: usize,
     pub quit: bool,
     pub hits: Hits,
+    /// This machine's short name, for the header.
+    pub host: String,
 }
 
 impl App {
@@ -107,6 +109,7 @@ impl App {
             view_h: 20,
             quit: false,
             hits: Hits::default(),
+            host: String::new(),
         };
         for fi in 0..app.facts.len() {
             for ti in 0..app.facts[fi].tools.len() {
@@ -177,7 +180,7 @@ impl App {
                 },
                 Some(1 | 127) if tool.none.is_some() && o.out.trim().is_empty() && o.err.trim().is_empty() => {
                     let (v, why) = tool.none.unwrap_or_default();
-                    Kind::Ok(Val { text: v.into(), warn: Some(why.into()) })
+                    Kind::Ok(Val { text: v.into(), warn: Some(why.into()), meter: None })
                 }
                 Some(127) => Kind::Unknown(not_installed(&o.err)),
                 _ if o.err.contains("booted with systemd") => Kind::Unknown("systemd is not running here".into()),

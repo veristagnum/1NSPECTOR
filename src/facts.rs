@@ -18,6 +18,8 @@ const SERVICES: usize = 5;
 pub struct Val {
     pub text: String,
     pub warn: Option<String>,
+    /// For a value that is a share of something (disk used, CPU busy): 0 to 1.
+    pub meter: Option<f32>,
 }
 
 pub type Parse = fn(&str) -> Option<Val>;
@@ -185,7 +187,7 @@ fn mac() -> Vec<Fact> {
                 }),
             ],
         ),
-        f(SYSTEM, "Time now", vec![t("date '+%a %d %b %H:%M:%S %Z'", |s| ok(first(s)?)).hb(), t("sntp -t 2 time.apple.com", sntp).probe()]),
+        f(SYSTEM, "Time now", vec![t("date '+%a %d %b %H:%M:%S %Z'", clock).hb(), t("sntp -t 2 time.apple.com", sntp).probe()]),
         f(
             CPU,
             "Cores",
@@ -404,7 +406,7 @@ fn linux() -> Vec<Fact> {
             SYSTEM,
             "Time now",
             vec![
-                t("date '+%a %d %b %H:%M:%S %Z'", |s| ok(first(s)?)).hb(),
+                t("date '+%a %d %b %H:%M:%S %Z'", clock).hb(),
                 t("timedatectl show -p NTPSynchronized --value", |s| match first(s)? {
                     "yes" => ok("synced by NTP"),
                     _ => warn("not synced", "The clock is not synced with a time server, so it may drift."),
@@ -448,7 +450,7 @@ fn linux() -> Vec<Fact> {
                 t("free -b | sed -n 2p", |s| {
                     let w: Vec<f64> = s.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
                     let (total, used) = (*w.first()?, *w.get(1)?);
-                    ok(format!("{} / {} ({:.0}%)", gib(used), gib(total), used / total * 100.0))
+                    metered(ok(format!("{} / {} ({:.0}%)", gib(used), gib(total), used / total * 100.0)), used / total)
                 })
                 .hb(),
                 t("grep MemAvailable /proc/meminfo", |s| {
@@ -659,11 +661,16 @@ fn brew_services(s: &str) -> Option<Val> {
 }
 
 fn ok(s: impl Into<String>) -> Option<Val> {
-    Some(Val { text: s.into(), warn: None })
+    Some(Val { text: s.into(), warn: None, meter: None })
 }
 
 fn warn(s: impl Into<String>, why: impl Into<String>) -> Option<Val> {
-    Some(Val { text: s.into(), warn: Some(why.into()) })
+    Some(Val { text: s.into(), warn: Some(why.into()), meter: None })
+}
+
+/// The same value, drawn with a meter filled to `share` (0 to 1).
+fn metered(v: Option<Val>, share: f64) -> Option<Val> {
+    v.map(|v| Val { meter: Some(share.clamp(0.0, 1.0) as f32), ..v })
 }
 
 fn lines(s: &str) -> impl Iterator<Item = &str> {
@@ -777,6 +784,15 @@ fn bsd_uptime(s: &str) -> Option<Val> {
     if out.is_empty() { None } else { ok(out.join(" ")) }
 }
 
+/// "Wed 23 Dec 09:31:29 UTC" → the time first, then the day.
+fn clock(s: &str) -> Option<Val> {
+    let line = first(s)?;
+    match line.split_whitespace().collect::<Vec<_>>()[..] {
+        [day, date, month, time, zone] => ok(format!("{time} {zone} · {day} {date} {month}")),
+        _ => ok(line),
+    }
+}
+
 fn sntp(s: &str) -> Option<Val> {
     let secs: f64 = first(s)?.split_whitespace().next()?.parse().ok()?;
     let ms = secs * 1000.0;
@@ -792,15 +808,13 @@ fn loadavg(s: &str) -> Option<Val> {
     if w.len() < 3 {
         return None;
     }
-    ok(format!("{} · {} · {}  (1,\u{a0}5,\u{a0}15\u{a0}min)", w[0], w[1], w[2]))
+    ok(format!("{}  {}  {} · over 1, 5, 15 min", w[0], w[1], w[2]))
 }
 
 fn usage(busy: f64, user: f64, sys: f64) -> Option<Val> {
     let text = format!("{busy:.0}% busy · user {user:.0}% · system {sys:.0}%");
-    if busy > 90.0 {
-        return warn(text, "The CPU is almost fully busy.");
-    }
-    ok(text)
+    let v = if busy > 90.0 { warn(text, "The CPU is almost fully busy.") } else { ok(text) };
+    metered(v, busy / 100.0)
 }
 
 fn swap(used: f64, total: f64) -> Option<Val> {
@@ -808,13 +822,11 @@ fn swap(used: f64, total: f64) -> Option<Val> {
         return ok("no swap");
     }
     if used <= 0.0 {
-        return ok(format!("none used of {}", gib(total)));
+        return metered(ok(format!("none used of {}", gib(total))), 0.0);
     }
     let text = format!("{} / {} used", gib(used), gib(total));
-    if used / total > 0.5 {
-        return warn(text, "Over half of swap is in use: memory was tight recently.");
-    }
-    ok(text)
+    let v = if used / total > 0.5 { warn(text, "Over half of swap is in use: memory was tight recently.") } else { ok(text) };
+    metered(v, used / total)
 }
 
 fn df(s: &str) -> Option<Val> {
@@ -823,10 +835,12 @@ fn df(s: &str) -> Option<Val> {
     let pct = w.get(4)?;
     let n: f64 = pct.trim_end_matches('%').parse().ok()?;
     let text = format!("{avail} free · {pct} used");
-    if n >= 90.0 {
-        return warn(text, "Less than a tenth is free. Updates and swap need space, and can fail when the disk is this full.");
-    }
-    ok(text)
+    let v = if n >= 90.0 {
+        warn(text, "Less than a tenth is free. Updates and swap need space, and can fail when the disk is this full.")
+    } else {
+        ok(text)
+    };
+    metered(v, n / 100.0)
 }
 
 /// "2026-12-20-101010" → "2026-12-20 10:10".
